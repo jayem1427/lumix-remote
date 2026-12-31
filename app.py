@@ -8,19 +8,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import threading
 import time
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import os
 import subprocess
 import sys
 
 from gimbal import GimbalLink
-from lumix import DEFAULT_IP, CameraError, CamFile, LiveView, Lumix, Reply, discover, download, fetch
+from lumix import DEFAULT_IP, MENU_SETTINGS, CameraError, CamFile, LiveView, Lumix, Reply, discover, download, fetch, read_exposure
 from tracker import FakeGimbal, Tracker
 
 INDEX = Path(__file__).with_name("index.html")
@@ -34,10 +36,25 @@ class FakeLumix(Lumix):
     def __init__(self, ip: str = DEFAULT_IP):
         super().__init__(ip)
         self.rec_since: float | None = None
+        self.values = {"iso": "200", "focal": "2048/256", "videoquality": "mp4_30p_100mbps_4k",
+                         "whitebalance": "auto", "colormode": "vivid", "exposure": "0", "peaking": "high"}
 
-    def cgi(self, mode: str, check: bool = True, **params: str) -> Reply:
+    def cgi(self, mode: str, check: bool = True, timeout: float | None = None, **params: str) -> Reply:
         time.sleep(0.03)
         value = params.get("value", "")
+        kind = params.get("type", "")
+        if mode == "setsetting":
+            self.values[kind] = value
+        elif mode == "getsetting":
+            return Reply(f'<camrply><result>ok</result><settingvalue {kind}="{self.values.get(kind, "")}"/></camrply>')
+        elif mode == "getinfo" and kind == "lens":
+            return Reply("ok,2304/256,925/256,3072/256,-1536/256,0,off,42,14,on,128/1024,on")
+        elif mode == "getinfo":
+            ids = ["aperture", "exposure2"]
+            ids += [f"sensitivity_{v}" for v in ("auto", 200, 400, 800, 1600, 3200, 6400, 12800, 25600)]
+            ids += [p + v for n, (_, p, vals) in MENU_SETTINGS.items() if n != "iso" for v in vals if "cine" not in v]
+            items = "".join(f'<item id="menu_item_id_{i}" enable="yes"/>' for i in ids)
+            return Reply(f"<camrply><result>ok</result><menuinfo>{items}</menuinfo></camrply>")
         if mode == "camcmd" and value == "video_recstart":
             self.rec_since = time.time()
         elif mode == "camcmd" and value == "video_recstop":
@@ -106,7 +123,11 @@ class App:
         self.thumbs: dict[str, bytes] = {}
         self.thumb_lock = threading.Lock()
         self.job: dict = {"running": False}
+        self.preview_step = ""  # what a running video preview is doing, for the page
+        self.preview_path: Path | None = None
         self.gimbal = FakeGimbal() if demo else GimbalLink()
+        self.last_photo: str | None = None  # newest file on the card as of the last preview
+        self.live_error: str | None = None
         self.manual_until = 0.0  # manual gimbal moves pause tracking until then
         self.tracker = Tracker(self.live, self.gimbal, lambda: self.manual_until)
 
@@ -136,6 +157,102 @@ class App:
         elif action != "config":
             raise ValueError(f"unknown tracking action {action!r}")
         return {"track": t.status()}
+
+    # --- video preview -------------------------------------------------------------------------
+    def preview(self) -> dict:
+        """Take a photo, copy it here and describe it, so the page can show it as a video frame."""
+        if not self.lock.acquire(blocking=False):
+            raise CameraError("the camera is busy")
+        try:
+            if self.mode != "rec":
+                raise CameraError("camera is in play mode; switch back to Shoot")
+            if self.cam.state().get("rec") == "on":
+                raise CameraError("stop recording first")
+            quality = self.cam.get_setting("videoquality")
+            self.preview_step = "Taking the photo"
+            if self.demo:
+                path, info = self._demo_shot()
+            else:
+                path = self._shoot_and_pull()
+                info = read_exposure(path.read_bytes())
+            self.preview_path = path
+        finally:
+            self.preview_step = ""
+            self.lock.release()
+        fps = re.search(r"_(\d+)[pi]_", quality)
+        return {"name": path.name, "quality": quality, "fps": int(fps[1]) if fps else 30,
+                "live_error": self.live_error, **info}
+
+    def _shoot_and_pull(self) -> Path:
+        self.dest.mkdir(parents=True, exist_ok=True)
+        self.live.stop()
+        try:
+            if self.last_photo is None:  # know what is on the card first, to recognise the new photo
+                self.preview_step = "Checking the card"
+                self.mode = "play"
+                self.last_photo = self._newest_name()
+                self.cam.rec_mode()
+                self.mode = "rec"
+                time.sleep(0.8)
+            self.preview_step = "Taking the photo"
+            self.cam.capture_and_wait()
+            self.mode = "play"
+            f = self._wait_new_photo()
+            self.preview_step = "Copying it from the camera"
+            path = self.dest / f.filename
+            n = 2
+            while path.exists():  # an older photo from before the card was formatted; keep it
+                path = self.dest / f"{Path(f.filename).stem}_{n}{Path(f.filename).suffix}"
+                n += 1
+            download(f.original["url"], path)
+            return path
+        finally:
+            self._back_to_rec()
+
+    def _newest_name(self) -> str:
+        self.cam.play_mode()
+        time.sleep(0.8)
+        try:
+            return self.cam.newest_photo().filename
+        except CameraError as e:
+            if "no photo" in str(e):
+                return ""
+            raise
+
+    def _wait_new_photo(self, timeout: float = 75.0) -> CamFile:
+        """Wait for a photo that wasn't there before. During a long exposure the camera doesn't answer."""
+        deadline = time.monotonic() + timeout
+        misses = 0
+        while time.monotonic() < deadline and misses < 6:
+            try:
+                self.cam.play_mode()
+                time.sleep(0.8)
+                f = self.cam.newest_photo()
+                if f.filename != self.last_photo:
+                    self.last_photo = f.filename
+                    return f
+                misses += 1
+            except CameraError:
+                pass
+            time.sleep(1.0)
+        raise CameraError("the camera didn't save a photo (is it in a photo mode, with room on the card?)")
+
+    def _back_to_rec(self) -> None:
+        """Return to record mode and restart live view; failures are kept in live_error."""
+        self.live_error = None
+        try:
+            self.cam.rec_mode()
+            self.mode = "rec"
+            self.live.start()
+        except (CameraError, OSError) as e:
+            self.live_error = str(e)
+
+    def _demo_shot(self) -> tuple[Path, dict]:
+        """Pretend shot of a dim room: the shutter time follows from the chosen ISO and aperture."""
+        time.sleep(1.5)
+        f = 2 ** (int(self.cam.values["focal"].split("/")[0]) / 512)
+        iso = int(self.cam.values["iso"]) if self.cam.values["iso"].isdigit() else 3200
+        return DEMO_ASSETS / "frame.jpg", {"exposure": 10 * (f / 16) ** 2 * 200 / iso, "f": round(f, 1), "iso": iso}
 
     # --- files -------------------------------------------------------------------------------
     def _local(self, f: CamFile) -> bool:
@@ -237,6 +354,7 @@ class App:
             info = self.cam.connect()
             self.connected = True
             self.mode = "rec"
+            self.last_photo = None  # could be a different card or camera
             live_error = None
             try:
                 self.live.start()
@@ -260,6 +378,8 @@ class App:
             c.record(action == "rec_start")
         elif action == "capture":
             c.capture()
+        elif action == "set":
+            c.set_setting(str(a["name"]), str(a["value"]))
         else:
             raise ValueError(f"unknown action {action!r}")
         return None
@@ -305,6 +425,25 @@ def make_handler(app: App):
                 else:
                     cams = discover()
                 self._json({"cameras": cams})
+            elif path == "/api/settings":
+                try:
+                    if not app.connected or app.mode != "rec":
+                        raise CameraError("camera isn't ready")
+                    self._json({"ok": True, "settings": app.cam.settings()})
+                except (CameraError, ValueError, ET.ParseError) as e:
+                    self._json({"ok": False, "error": str(e)})
+            elif path == "/api/preview":
+                self._json({"step": app.preview_step})
+            elif path == "/api/preview/image":
+                if not app.preview_path or not app.preview_path.exists():
+                    return self.send_error(404)
+                data = app.preview_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
             elif path == "/api/files/job":
                 self._json(app.job)
             elif path == "/api/files/thumb":
@@ -346,6 +485,10 @@ def make_handler(app: App):
                     if app.mode != "rec":
                         raise CameraError("camera is in play mode; switch back to Shoot")
                     out = app.run(a.get("action", ""), a)
+                elif path == "/api/preview":
+                    if not app.connected:
+                        raise CameraError("not connected")
+                    out = app.preview()
                 elif path == "/api/gimbal/connect":
                     app.gimbal.connect()
                     out = {"gimbal": app.gimbal.status()}

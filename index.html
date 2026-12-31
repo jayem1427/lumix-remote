@@ -238,6 +238,33 @@
   .boxes i.lock { border: 2px solid var(--accent); box-shadow: 0 0 0 1px rgba(0,0,0,.4); }
   .viewer.tracking { box-shadow: 0 0 0 2px var(--accent); }
 
+  /* exposure + video preview */
+  .field { display: grid; gap: 5px; font-size: 12px; color: var(--dim); }
+  .field select {
+    width: 100%; height: 38px; padding: 0 8px; font: 13px var(--mono);
+    background: var(--raised); color: var(--text); border: 1px solid var(--line-hi); border-radius: 6px; cursor: pointer;
+  }
+  .field select:focus-visible { outline: 1px solid var(--accent); }
+  .field select:disabled { opacity: .4; cursor: default; }
+  .preview { position: fixed; inset: 0; z-index: 10; background: #000; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+  .pv-stage { display: grid; min-height: 0; overflow: hidden; place-items: center; }
+  .pv-stage canvas { max-width: 100%; max-height: 100%; min-width: 0; min-height: 0; cursor: zoom-in; }
+  .pv-stage.full { overflow: auto; place-items: start; }
+  .pv-stage.full canvas { max-width: none; max-height: none; cursor: zoom-out; }
+  .pv-msg { font: 13px var(--mono); color: var(--dim); user-select: text; }
+  .pv-msg.bad { color: var(--rec); }
+  .pv-bar {
+    display: flex; align-items: center; gap: 12px; padding: 10px 20px; min-height: 55px;
+    background: var(--panel); border-top: 1px solid var(--line);
+  }
+  .pv-bar .btn { width: auto; height: 34px; padding: 0 14px; gap: 10px; flex: none; }
+  .pv-info { flex: 1; min-width: 0; font: 12px/1.5 var(--mono); color: var(--text); user-select: text; }
+  .pv-info div { color: var(--accent); }
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 6px; }
+  .looks { display: grid; grid-template-columns: 1fr auto auto; gap: 6px; }
+  .looks select { min-width: 0; }
+  .looks .btn { height: 38px; width: auto; padding: 0 12px; }
+
   [hidden] { display: none !important; }
 
   /* view tabs */
@@ -369,6 +396,25 @@
     </section>
 
     <section>
+      <h2>Exposure <em id="expNote"></em></h2>
+      <div class="fields" id="fields"></div>
+      <div class="stack" style="margin-top:10px">
+        <button class="btn" id="pvBtn">Video preview<kbd>L</kbd></button>
+      </div>
+      <div class="seg-hint">Takes a photo, shows it as a video frame</div>
+    </section>
+
+    <section>
+      <h2>Looks <em id="lookNote"></em></h2>
+      <div class="looks field">
+        <select id="lookSel" aria-label="Saved looks"></select>
+        <button class="btn" id="lookSave" title="Save the current settings as a look">Save</button>
+        <button class="btn" id="lookDel" title="Delete the selected look" disabled>Delete</button>
+      </div>
+      <div class="seg-hint">Saved settings, so shots match</div>
+    </section>
+
+    <section>
       <h2>Zoom <em id="zoomNote">power zoom</em></h2>
       <div class="stack rocker">
         <button class="btn" data-hold="zoom_in"><strong>T<small>Tele</small></strong><kbd>E</kbd></button>
@@ -442,6 +488,18 @@
     <div class="bar"><i id="fProgBar"></i></div>
   </div>
   <div class="fgrid" id="fGrid"></div>
+</div>
+
+<div class="preview" id="preview" hidden>
+  <div class="pv-stage" id="pvStage"><div class="pv-msg" id="pvMsg"></div><canvas id="pvCanvas" hidden></canvas></div>
+  <div class="pv-bar">
+    <div class="pv-info" id="pvInfo"></div>
+    <button class="btn toggle" id="pvDimBtn" aria-pressed="true" hidden>Video brightness</button>
+    <button class="btn toggle" id="pvMarkBtn" aria-pressed="false" hidden>Blown highlights<kbd>H</kbd></button>
+    <button class="btn toggle" id="pvCmpBtn" aria-pressed="false" hidden>Compare last<kbd>C</kbd></button>
+    <button class="btn" id="pvAgain">Take again<kbd>L</kbd></button>
+    <button class="btn" id="pvClose">Close<kbd>Esc</kbd></button>
+  </div>
 </div>
 
 <footer>
@@ -623,10 +681,262 @@ setInterval(() => {
 $("#recBtn").addEventListener("click", toggleRec);
 $("#shotBtn").addEventListener("click", () => cmd("capture"));
 
+/* ---------- camera settings ---------- */
+const FIELDS = { aperture: "Aperture", shutter: "Shutter", iso: "ISO", ev: "Brightness (EV)", wb: "White balance",
+                 color: "Color profile", video: "Video format", peaking: "Focus marks" };
+const cam = { settings: {}, applying: false };
+
+function note(sel, text) { const n = $(sel); n.textContent = text; n.classList.toggle("warn", !!text); }
+
+async function loadSettings() {
+  const busy = () => !state.live || state.view !== "shoot" || pv.busy || cam.applying || document.activeElement?.tagName === "SELECT";
+  if (busy()) return;
+  let s;
+  try { s = await (await fetch("/api/settings")).json(); } catch { return; }
+  if (!s.ok || busy()) return;
+  cam.settings = s.settings;
+  $("#fields").replaceChildren(...Object.keys(FIELDS).filter((n) => s.settings[n]).map((n) => {
+    const { value, options } = s.settings[n];
+    const f = document.createElement("label"), sel = document.createElement("select");
+    f.className = "field";
+    sel.append(...options.map(([v, text]) => new Option(text, v, false, v === value)));
+    sel.addEventListener("change", async () => {
+      const v = sel.value;
+      sel.blur();  // so keyboard shortcuts work again
+      const res = await cmd("set", { name: n, value: v });
+      note("#expNote", res.ok ? "" : "camera refused that");
+      await sleep(400);
+      loadSettings();  // show what the camera really chose
+    });
+    f.append(FIELDS[n], sel);
+    return f;
+  }));
+}
+
+/* ---------- looks: named sets of camera settings, kept in this browser ---------- */
+const LOOK_KEYS = ["video", "color", "wb", "iso", "aperture", "shutter", "ev"];
+let looks = {};
+try { looks = JSON.parse(localStorage.getItem("g7looks") || "{}"); } catch {}
+function showLooks(pick = "") {
+  $("#lookSel").replaceChildren(new Option(Object.keys(looks).length ? "Choose a look" : "None saved", ""),
+    ...Object.keys(looks).sort().map((n) => new Option(n, n, false, n === pick)));
+  $("#lookDel").disabled = !pick;
+  try { localStorage.setItem("g7looks", JSON.stringify(looks)); } catch {}
+}
+showLooks();
+$("#lookSave").addEventListener("click", () => {
+  const name = (prompt("Name this look, e.g. Aluminum close-up", $("#lookSel").value) || "").trim();
+  if (!name) return;
+  looks[name] = Object.fromEntries(LOOK_KEYS.filter((k) => cam.settings[k]).map((k) => [k, cam.settings[k].value]));
+  showLooks(name);
+  note("#lookNote", "saved");
+});
+$("#lookDel").addEventListener("click", () => {
+  const name = $("#lookSel").value;
+  if (name && confirm(`Delete the look "${name}"?`)) { delete looks[name]; showLooks(); note("#lookNote", ""); }
+});
+$("#lookSel").addEventListener("change", async (e) => {
+  const name = e.target.value, look = looks[name];
+  e.target.blur();
+  $("#lookDel").disabled = !name;
+  if (!look || !state.live) return;
+  cam.applying = true;
+  const failed = [];
+  for (const k of LOOK_KEYS) {
+    if (look[k] == null || cam.settings[k]?.value === look[k]) continue;
+    const res = cam.settings[k] ? await cmd("set", { name: k, value: look[k] }) : { ok: false };
+    if (!res.ok) failed.push((FIELDS[k] || k).toLowerCase());
+    await sleep(150);
+  }
+  cam.applying = false;
+  note("#lookNote", failed.length ? `couldn't set ${failed.join(", ")}` : "applied");
+  loadSettings();
+});
+
+/* ---------- video preview: a photo cropped, sized and darkened to match a video frame ---------- */
+const pv = { busy: false, open: false, shot: null, last: null, dim: true, marks: false, compare: false, split: 0.5 };
+const CROP_4K = 3840 / 4592;  // 4K uses about this much of the sensor's width
+const secs = (s) => s >= 0.4 ? `${+s.toFixed(1)} s` : `1/${Math.round(1 / s)} s`;
+
+function pvMessage(text, bad) {
+  $("#pvMsg").textContent = text;
+  $("#pvMsg").classList.toggle("bad", !!bad);
+  $("#pvMsg").hidden = !text;
+  $("#pvCanvas").hidden = !!text;
+}
+async function videoPreview() {
+  if (pv.busy || !state.live || state.view !== "shoot") return;
+  pv.busy = pv.open = true;
+  releaseAll();
+  $("#preview").hidden = false;
+  $("#pvAgain").disabled = true;
+  for (const b of ["#pvDimBtn", "#pvMarkBtn", "#pvCmpBtn"]) $(b).hidden = true;
+  $("#pvInfo").textContent = "";
+  $("#pvStage").classList.remove("full");
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  const t0 = Date.now();
+  let step = "Taking the photo";
+  const tick = setInterval(async () => {
+    try { step = (await (await fetch("/api/preview")).json()).step || step; } catch {}
+    if (!pv.busy) return;
+    const t = Math.round((Date.now() - t0) / 1000);
+    pvMessage(`${step}... ${t} s` + (t > 8 && step.startsWith("Taking") ? " (dark scene, long exposure)" : ""));
+  }, 500);
+  pvMessage(step + "...");
+  const res = await post("/api/preview", {});
+  log("video preview", res);
+  let img = null;
+  if (res.ok) {
+    img = new Image();
+    img.src = "/api/preview/image?" + Date.now();
+    try { await img.decode(); } catch { img = null; }
+  }
+  clearInterval(tick);
+  pv.busy = false;
+  $("#pvAgain").disabled = false;
+  // The camera left record mode to hand over the file, so the stream has to be reopened.
+  $("#live").src = "/stream?" + Date.now();
+  if (!img) return pvMessage(res.error || "The photo couldn't be opened", true);
+  showPreview(img, res);
+  loadSettings();
+}
+function showPreview(img, r) {
+  const is4k = /4k/.test(r.quality);
+  const sw = img.naturalWidth * (is4k ? CROP_4K : 1), sh = Math.min(sw * 9 / 16, img.naturalHeight);
+  const [w, h] = is4k ? [3840, 2160] : [1920, 1080];
+  const quarter = view.rot % 180 !== 0;
+  const c = document.createElement("canvas"), g = c.getContext("2d", { willReadFrequently: true });
+  c.width = quarter ? h : w;
+  c.height = quarter ? w : h;
+  g.translate(c.width / 2, c.height / 2);
+  g.scale(view.mirror ? -1 : 1, 1);
+  g.rotate(view.rot * Math.PI / 180);
+  g.imageSmoothingQuality = "high";
+  g.drawImage(img, (img.naturalWidth - sw) / 2, (img.naturalHeight - sh) / 2, sw, sh, -w / 2, -h / 2, w, h);
+  // Video can't expose for longer than one frame. If the photo did, darken it by the difference.
+  let factor = r.exposure ? Math.min(1, 1 / r.fps / r.exposure) : 1;
+  if (factor > 0.9) factor = 1;
+  pv.last = pv.shot;
+  pv.shot = { base: c, factor, cache: {}, blown: factor === 1 ? blownShare(c) : null };
+  const tips = [];
+  if (factor < 1) tips.push(`The photo needed ${secs(r.exposure)}, but video stops at 1/${r.fps} s: ` +
+    `${Math.log2(1 / factor).toFixed(1)} stops darker. Add light, open the aperture or raise ISO.`);
+  if (pv.shot.blown > 0.01) tips.push(`${(pv.shot.blown * 100).toFixed(1)}% of the picture is blown out to white. Lower the exposure or soften the light.`);
+  if (r.iso >= 1600) tips.push(`ISO ${r.iso} adds grain. More light lets you lower it.`);
+  if (r.f > 11.5) tips.push(`f/${Math.round(r.f)} softens fine detail. f/5.6 to f/8 is sharper.`);
+  if (cam.settings.wb?.value === "auto") tips.push("White balance is on Auto, so color can shift between shots. Pick a fixed one.");
+  if (r.live_error) tips.push(`Live view didn't restart: ${r.live_error}`);
+  const info = $("#pvInfo");
+  info.textContent = [r.exposure && secs(r.exposure), r.f && `f/${+r.f.toFixed(1)}`, r.iso && `ISO ${r.iso}`,
+    `${is4k ? "4K" : "1080p"} ${r.fps} fps frame`, r.name].filter(Boolean).join("  ·  ");
+  info.append(...tips.map((t) => el("div", null, t)));
+  pv.dim = true;
+  pv.compare = false;
+  $("#pvDimBtn").hidden = factor === 1;
+  $("#pvMarkBtn").hidden = false;
+  $("#pvCmpBtn").hidden = !pv.last || pv.last.base.width !== c.width || pv.last.base.height !== c.height;
+  pvMessage("");
+  pvDraw();
+}
+const BLOWN = 250;  // all three channels at or above this hold no detail
+function blownShare(c) {
+  const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+  let n = 0;
+  for (let i = 0; i < d.length; i += 4) if (d[i] >= BLOWN && d[i + 1] >= BLOWN && d[i + 2] >= BLOWN) n++;
+  return n / (d.length / 4);
+}
+// The shot as it should look now: darkened to video brightness and/or with blown areas painted red.
+function pvRender(shot) {
+  const dim = pv.dim && shot.factor < 1, key = `${dim}${pv.marks}`;
+  if (!dim && !pv.marks) return shot.base;
+  if (shot.cache.key === key) return shot.cache.canvas;
+  const c = document.createElement("canvas"), g = c.getContext("2d");
+  c.width = shot.base.width;
+  c.height = shot.base.height;
+  const px = shot.base.getContext("2d").getImageData(0, 0, c.width, c.height), d = px.data;
+  const lut = Uint8ClampedArray.from({ length: 256 }, (_, v) => {  // scale the light, not the sRGB code
+    const x = v / 255, lin = (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4) * (dim ? shot.factor : 1);
+    return 255 * (lin <= 0.0031308 ? lin * 12.92 : 1.055 * lin ** (1 / 2.4) - 0.055);
+  });
+  for (let i = 0; i < d.length; i += 4) {
+    d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]];
+    if (pv.marks && d[i] >= BLOWN && d[i + 1] >= BLOWN && d[i + 2] >= BLOWN) { d[i] = 255; d[i + 1] = d[i + 2] = 0; }
+  }
+  g.putImageData(px, 0, 0);
+  shot.cache = { key, canvas: c };
+  return c;
+}
+function pvDraw() {
+  if (!pv.shot) return;
+  const c = $("#pvCanvas"), g = c.getContext("2d"), now = pvRender(pv.shot);
+  if (c.width !== now.width || c.height !== now.height) { c.width = now.width; c.height = now.height; }
+  g.drawImage(now, 0, 0);
+  if (pv.compare && pv.last) {  // previous shot on the left of the divider, this one on the right
+    const x = Math.round(pv.split * c.width);
+    if (x > 0) g.drawImage(pvRender(pv.last), 0, 0, x, c.height, 0, 0, x, c.height);
+    g.fillStyle = "#f2a93b";
+    g.fillRect(x - 3, 0, 6, c.height);
+    g.font = "600 44px sans-serif";
+    g.textBaseline = "top";
+    g.shadowColor = "#000";
+    g.shadowBlur = 12;
+    g.fillStyle = "#fff";
+    g.textAlign = "right";
+    g.fillText("Last", x - 24, 24);
+    g.textAlign = "left";
+    g.fillText("This", x + 24, 24);
+    g.shadowBlur = 0;
+  }
+  $("#pvDimBtn").setAttribute("aria-pressed", String(pv.dim));
+  $("#pvMarkBtn").setAttribute("aria-pressed", String(pv.marks));
+  $("#pvCmpBtn").setAttribute("aria-pressed", String(pv.compare));
+}
+function pvToggle(what, button) {
+  if (pv.busy || $(button).hidden) return;
+  pv[what] = !pv[what];
+  pvDraw();
+}
+function closePreview() {
+  if (pv.busy) return;
+  pv.open = false;
+  $("#preview").hidden = true;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+$("#pvBtn").addEventListener("click", videoPreview);
+$("#pvAgain").addEventListener("click", videoPreview);
+$("#pvClose").addEventListener("click", closePreview);
+$("#pvDimBtn").addEventListener("click", () => pvToggle("dim", "#pvDimBtn"));
+$("#pvMarkBtn").addEventListener("click", () => pvToggle("marks", "#pvMarkBtn"));
+$("#pvCmpBtn").addEventListener("click", () => pvToggle("compare", "#pvCmpBtn"));
+$("#pvCanvas").addEventListener("pointermove", (e) => {
+  if (!pv.compare || pv.queued) return;
+  const b = e.target.getBoundingClientRect();
+  pv.split = Math.min(1, Math.max(0, (e.clientX - b.left) / b.width));
+  pv.queued = true;
+  requestAnimationFrame(() => { pv.queued = false; pvDraw(); });
+});
+$("#pvCanvas").addEventListener("click", (e) => {  // toggle actual size, centred on the click
+  const c = e.target, st = $("#pvStage"), b = c.getBoundingClientRect();
+  const x = (e.clientX - b.left) / b.width, y = (e.clientY - b.top) / b.height;
+  if (st.classList.toggle("full")) {
+    st.scrollLeft = x * c.offsetWidth - st.clientWidth / 2;
+    st.scrollTop = y * c.offsetHeight - st.clientHeight / 2;
+  }
+});
+// In full screen the browser keeps Esc for itself, so leaving full screen closes the preview too.
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement && pv.open) closePreview(); });
+
 /* ---------- keyboard ---------- */
 const KEY_HOLD = { e: "zoom_in", q: "zoom_out", a: "focus_near", d: "focus_far" };
 document.addEventListener("keydown", (e) => {
-  if (e.target.tagName === "INPUT") return;
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (pv.open) {
+    if (e.key === "Escape") closePreview();
+    else if (e.key.toLowerCase() === "l" && !e.repeat && !e.ctrlKey && !e.metaKey) videoPreview();
+    else if (e.key.toLowerCase() === "h") pvToggle("marks", "#pvMarkBtn");
+    else if (e.key.toLowerCase() === "c") pvToggle("compare", "#pvCmpBtn");
+    return;
+  }
   if (e.key === "Shift") state.shift = true;
   if (state.view !== "shoot") return;
   if (ARROWS[e.key]) { e.preventDefault(); if (!e.repeat) gPress(ARROWS[e.key]); return; }
@@ -636,6 +946,7 @@ document.addEventListener("keydown", (e) => {
   else if (k === "f") afAt(0.5, 0.5);
   else if (k === "r") toggleRec();
   else if (k === "p" && state.live) cmd("capture");
+  else if (k === "l") videoPreview();
   else if (k === "g") $("#thirds").classList.toggle("off");
   else if (k === "v") rotate(e.shiftKey ? -1 : 1);
   else if (k === "m") mirror();
@@ -814,7 +1125,9 @@ function goLive(ip, liveError) {
   $('[data-view="files"]').disabled = false;
   $("#waiting").textContent = liveError ? `Live view unavailable: ${liveError}` : "Waiting for live view";
   if (!liveError) $("#live").src = "/stream?" + Date.now();
+  loadSettings();
 }
+setInterval(loadSettings, 8000);  // follow changes made on the camera itself
 // Fit the viewer to the stream's shape (16:9 in video mode, 4:3 in photo) so grid and touch AF line up.
 setInterval(() => {
   const img = $("#live");
