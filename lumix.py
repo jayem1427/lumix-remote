@@ -9,8 +9,11 @@ Speaks the HTTP API the Panasonic Image App uses. Standard library only.
 from __future__ import annotations
 
 import argparse
+import math
+import re
 import select
 import socket
+import struct
 import sys
 import threading
 import time
@@ -26,6 +29,39 @@ DEVICE_NAME = "G7Remote"
 
 # cam.cgi word that drives focus toward each end. Swap the values if Near/Far feel reversed.
 FOCUS_WORD = {"near": "wide", "far": "tele"}
+
+# Apertures in third stops: the camera's value is 256 x Av, where f-number = 2^(Av/2).
+F_STOPS = ("1", "1.1", "1.2", "1.4", "1.6", "1.8", "2", "2.2", "2.5", "2.8", "3.2", "3.5", "4", "4.5", "5", "5.6",
+           "6.3", "7.1", "8", "9", "10", "11", "13", "14", "16", "18", "20", "22")
+# Shutter speeds: the camera's value is 256 x Tv, where time = 2^-Tv seconds.
+SHUTTERS = ("30", "40", "50", "60", "80", "100", "125", "160", "200", "250", "320", "400", "500", "640", "800",
+            "1000", "1300", "1600", "2000", "2500", "3200", "4000")
+
+
+def _same(*names: str) -> dict[str, str]:
+    return {n: n for n in names}
+
+
+# Settings chosen from a list: name -> (cam.cgi type, menu item prefix, {value: label}). The camera's menu
+# lists each value as an item called prefix + value, and says which are available in its current mode.
+MENU_SETTINGS = {
+    "iso": ("iso", "sensitivity_", {"auto": "Auto", "i_iso": "Intelligent"} | _same(
+        "100", "125", "160", "200", "250", "320", "400", "500", "640", "800", "1000", "1250", "1600", "2000",
+        "2500", "3200", "4000", "5000", "6400", "8000", "10000", "12800", "16000", "20000", "25600")),
+    "wb": ("whitebalance", "whitebalance_", {
+        "auto": "Auto", "daylight": "Daylight", "cloudy": "Cloudy", "shade": "Shade", "halogen": "Halogen",
+        "flash": "Flash", "white_set1": "Custom 1", "white_set2": "Custom 2", "white_set3": "Custom 3",
+        "white_set4": "Custom 4", "color_temp": "Kelvin (set on camera)"}),
+    "color": ("colormode", "ph_sty_", {
+        "standard": "Standard", "vivid": "Vivid", "natural": "Natural", "bw": "Monochrome", "scenery": "Scenery",
+        "portrait": "Portrait", "custom": "Custom", "cinelike_d": "Cinelike D", "cinelike_v": "Cinelike V"}),
+    "peaking": ("peaking", "peaking_", {"off": "Off", "low": "Low", "high": "High"}),
+    "video": ("videoquality", "v_quality_", {
+        "mp4_30p_100mbps_4k": "4K 30p", "mp4_25p_100mbps_4k": "4K 25p", "mp4_24p_100mbps_4k": "4K 24p",
+        "mp4_60p_28mbps": "1080 60p", "mp4_50p_28mbps": "1080 50p", "mp4_30p_20mbps": "1080 30p",
+        "mp4_25p_20mbps": "1080 25p"}),
+}
+EXPOSURE_COMP = {(str(n // 3) if n % 3 == 0 else f"{n}/3"): f"{n / 3:+.1f}" if n else "0" for n in range(-9, 10)}
 
 # Bypass any system proxy: the camera is a local access point with no internet.
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -62,14 +98,18 @@ class Lumix:
         self.ip = ip
         self.timeout = timeout
 
-    def cgi(self, mode: str, check: bool = True, **params: str) -> Reply:
+    def cgi(self, mode: str, check: bool = True, timeout: float | None = None, **params: str) -> Reply:
         query = urllib.parse.urlencode({"mode": mode, **params}, safe="/")
         url = f"http://{self.ip}/cam.cgi?{query}"
-        try:
-            with _opener.open(url, timeout=self.timeout) as r:
-                reply = Reply(r.read().decode("utf-8", "replace"))
-        except (OSError, ET.ParseError) as e:
-            raise CameraError(f"no reply from {self.ip}: {e}") from e
+        # The camera drops the odd request while it applies a change. Reads are safe to repeat; actions aren't.
+        for tries_left in (1, 0) if mode.startswith("get") else (0,):
+            try:
+                with _opener.open(url, timeout=timeout or self.timeout) as r:
+                    reply = Reply(r.read().decode("utf-8", "replace"))
+                break
+            except (OSError, ET.ParseError) as e:
+                if not tries_left:
+                    raise CameraError(f"no reply from {self.ip}: {e}") from e
         if check and not reply.ok:
             raise CameraError(f"{query} -> {reply.result or reply.raw[:80]!r}")
         return reply
@@ -124,12 +164,96 @@ class Lumix:
         self.cgi("camcmd", check=False, value="capture_cancel")
         return reply
 
+    # --- exposure settings -----------------------------------------------------------------
+    def get_setting(self, name: str) -> str:
+        """Read one setting, e.g. get_setting("iso") -> "200"."""
+        raw = self.cgi("getsetting", type=name).raw
+        node = ET.fromstring(raw).find("settingvalue") if raw.startswith("<") else None
+        return (node.get(name) or "") if node is not None else ""
+
+    def set_setting(self, name: str, value: str) -> Reply:
+        """Change a setting by the names used in settings(); value is the camera's own form."""
+        if name in MENU_SETTINGS:
+            kind, _, labels = MENU_SETTINGS[name]
+            valid = value in labels
+        elif name == "ev":
+            kind, valid = "exposure", value in EXPOSURE_COMP
+        elif name in ("aperture", "shutter"):
+            kind, valid = {"aperture": "focal", "shutter": "shtrspeed"}[name], re.fullmatch(r"-?\d{1,4}/256", value)
+        else:
+            raise ValueError(f"unknown setting {name!r}")
+        if not valid:
+            raise ValueError(f"bad {name} value {value!r}")
+        return self.cgi("setsetting", type=kind, value=value)
+
+    def settings(self) -> dict:
+        """Every setting the camera will change right now: {name: {"value": v, "options": [[v, label], ...]}}."""
+        menu = ET.fromstring(self.cgi("getinfo", type="curmenu").raw)
+        strip = len("menu_item_id_")
+        on = {i.get("id", "")[strip:] for i in menu.iter("item") if i.get("enable") == "yes"}
+        out = {}
+
+        def add(name, kind, options):
+            value = self.get_setting(kind)
+            if value and all(v != value for v, _ in options):
+                options = [[value, value], *options]
+            if len(options) > 1:
+                out[name] = {"value": value, "options": options}
+
+        if "aperture" in on:
+            stops = self.apertures()
+            now = self.get_setting("focal")
+            if now and all(v != now for v, _ in stops):
+                stops = sorted([*stops, [now, "f/" + f_number(int(now.split("/")[0]))]],
+                               key=lambda s: int(s[0].split("/")[0]))
+            add("aperture", "focal", stops)
+        if "shutter_speed" in on:
+            add("shutter", "shtrspeed", [[f"{round(256 * math.log2(int(t)))}/256", f"1/{t}"] for t in SHUTTERS])
+        if "exposure2" in on:
+            add("ev", "exposure", [[v, label] for v, label in EXPOSURE_COMP.items()])
+        for name, (kind, prefix, labels) in MENU_SETTINGS.items():
+            add(name, kind, [[v, label] for v, label in labels.items() if prefix + v in on])
+        return out
+
+    def apertures(self) -> list[list[str]]:
+        """Third-stop apertures the lens can do, widest first: [["925/256", "f/3.5"], ...]."""
+        limits = self.cgi("getinfo", type="lens").values  # smallest opening, widest opening, ...
+        hi, lo = (int(v.split("/")[0]) for v in limits[:2])
+        out = [[f"{lo}/256", "f/" + f_number(lo)]]
+        for i, f in enumerate(F_STOPS):
+            av = round(i * 256 / 3)
+            if lo + 43 < av <= hi:  # more than half a third-stop above the widest
+                out.append([f"{av}/256", "f/" + f])
+        return out
+
     # --- files ---------------------------------------------------------------------------
+    # Changing mode is slow while the camera is still writing to the card, so allow it extra time.
     def play_mode(self) -> None:
-        self.cgi("camcmd", value="playmode")
+        self.cgi("camcmd", timeout=15, value="playmode")
 
     def rec_mode(self) -> None:
-        self.cgi("camcmd", value="recmode")
+        self.cgi("camcmd", timeout=15, value="recmode")
+
+    def capture_and_wait(self, settle: float = 5.0) -> None:
+        """Take a photo and wait for it to be written. Returns when the photos-left count drops, or after
+        settle seconds: the count is the camera's estimate and doesn't move for every photo."""
+        before = self.state().get("remaincapacity")
+        self.capture()
+        deadline = time.monotonic() + settle
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            try:
+                if self.state().get("remaincapacity") != before:
+                    return
+            except CameraError:
+                pass  # it can miss a poll while busy
+
+    def newest_photo(self) -> CamFile:
+        """The last photo on the card, without listing everything. The camera must be in play mode."""
+        photo = MediaServer(self.ip).newest_photo()
+        if photo is None:
+            raise CameraError("no photo found on the card")
+        return photo
 
     def files(self) -> list[CamFile]:
         """List the card's contents. The camera must be in play mode."""
@@ -251,6 +375,24 @@ class MediaServer:
             if not children or start >= total:
                 return out
 
+    def newest_photo(self, oid: str = "0", depth: int = 0) -> CamFile | None:
+        _, total = self.browse(oid, 0, 1)
+        end = total
+        while end > 0:
+            start = max(0, end - 20)
+            didl, _ = self.browse(oid, start, end - start)
+            items = [self._item(e) for e in didl if e.tag.endswith("item")]
+            photos = [f for f in items if f.kind == "photo" and f.original]
+            if photos:
+                return max(photos, key=lambda f: f.filename)
+            if depth < 3:
+                for c in reversed([e for e in didl if e.tag.endswith("container")]):
+                    found = self.newest_photo(c.get("id", ""), depth + 1)
+                    if found:
+                        return found
+            end = start
+        return None
+
     @staticmethod
     def _item(el: ET.Element) -> CamFile:
         res = [{
@@ -344,6 +486,42 @@ def discover(timeout: float = 2.5) -> list[dict]:
         return [c for c in ex.map(confirm, found.items()) if c]
 
 
+def f_number(av256: int) -> str:
+    """Nearest marked f-number for a camera aperture value."""
+    i = round(av256 * 3 / 256)
+    return F_STOPS[i] if 0 <= i < len(F_STOPS) else f"{2 ** (av256 / 512):.1f}"
+
+
+def read_exposure(jpeg: bytes) -> dict:
+    """Exposure time (s), f-number and ISO from a JPEG's EXIF block; missing values are left out."""
+    out: dict = {}
+    base = jpeg.find(b"Exif\0\0", 0, 65536) + 6
+    if base < 6:
+        return out
+    try:
+        order = "<" if jpeg[base:base + 2] == b"II" else ">"
+
+        def u(fmt, at):
+            return struct.unpack_from(order + fmt, jpeg, base + at)
+
+        def tags(ifd):
+            for k in range(u("H", ifd)[0]):
+                at = ifd + 2 + 12 * k
+                yield u("H", at)[0], at + 8
+
+        exif = next((u("I", at)[0] for tag, at in tags(u("I", 4)[0]) if tag == 0x8769), None)
+        for tag, at in tags(exif) if exif else ():
+            if tag in (0x829A, 0x829D):  # ExposureTime, FNumber: rationals
+                num, den = u("II", u("I", at)[0])
+                if den:
+                    out["exposure" if tag == 0x829A else "f"] = num / den
+            elif tag == 0x8827:
+                out["iso"] = u("H", at)[0]
+    except struct.error:
+        pass
+    return out
+
+
 def fetch(url: str, timeout: float = 10.0) -> bytes:
     try:
         with _opener.open(url, timeout=timeout) as r:
@@ -401,6 +579,8 @@ class LiveView:
         self._sock = sock
         self._stop.clear()
         try:
+            # Playback resets the size to 320x240, and a new size only takes effect before the stream starts.
+            self.cam.cgi("setsetting", check=False, type="liveviewsize", value="vga")
             self.cam.cgi("startstream", value=str(self.port))
         except CameraError:
             self.stop()
